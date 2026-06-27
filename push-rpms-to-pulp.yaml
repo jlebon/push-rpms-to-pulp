@@ -1,0 +1,144 @@
+# Tenant release pipeline: publishes built RPMs to Pulp after merge to main.
+# This is a lightweight alternative to the full managed push-rpms-to-pulp
+# pipeline — no signing, advisories, or Enterprise Contract validation. When
+# signing is needed, switch to the managed pipeline pattern and the canonical
+# pipeline definition in the release catalog (or Hummingbird's fork of it).
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: push-rpms-to-pulp
+spec:
+  params:
+    - name: snapshot
+      type: string
+      description: Namespaced name of the Snapshot (namespace/name)
+    - name: ociStorage
+      type: string
+      description: OCI repo for Trusted Artifact storage
+    - name: catalogGitUrl
+      type: string
+      description: URL of the release-service-catalog repo
+      default: https://github.com/konflux-ci/release-service-catalog.git
+    - name: catalogGitRevision
+      type: string
+      description: Pinned revision of release-service-catalog
+      default: "87e4b26823690e597767317e9b585d7009af6fc6"  # pin; update via renovate
+    - name: pulpDomain
+      type: string
+      description: Pulp domain to publish RPMs to
+    - name: pulpSecretName
+      type: string
+      description: Name of the Secret containing Pulp cli.toml credentials
+    - name: dataDir
+      type: string
+      description: The location where data will be stored
+      default: /var/workdir/release
+  tasks:
+    - name: collect-snapshot-data
+      params:
+        - name: snapshot
+          value: $(params.snapshot)
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: dataDir
+          value: $(params.dataDir)
+        - name: catalogGitUrl
+          value: $(params.catalogGitUrl)
+        - name: catalogGitRevision
+          value: $(params.catalogGitRevision)
+      taskSpec:
+        params:
+          - name: snapshot
+            type: string
+          - name: ociStorage
+            type: string
+          - name: dataDir
+            type: string
+          - name: catalogGitUrl
+            type: string
+          - name: catalogGitRevision
+            type: string
+        results:
+          - name: snapshotSpec
+            type: string
+          - name: resultsDir
+            type: string
+          - name: sourceDataArtifact
+            type: string
+        volumes:
+          - name: workdir
+            emptyDir: {}
+        stepTemplate:
+          volumeMounts:
+            - name: workdir
+              mountPath: /var/workdir
+        steps:
+          - name: collect
+            image: quay.io/konflux-ci/release-service-utils@sha256:5546fa78d3c88d7b6a2e8cff8902f7757f00541d0bbaf113b9f293133894afa3
+            script: |
+              #!/usr/bin/env bash
+              set -euxo pipefail
+              DATA_DIR="$(params.dataDir)"
+              SUBDIR="$(context.pipelineRun.uid)"
+
+              mkdir -p "${DATA_DIR}/${SUBDIR}/results"
+
+              IFS='/' read -r NS NAME <<< "$(params.snapshot)"
+              kubectl get snapshot "${NAME}" -n "${NS}" \
+                -o jsonpath='{.spec}' | jq '.' \
+                > "${DATA_DIR}/${SUBDIR}/snapshot_spec.json"
+
+              echo -n "${SUBDIR}/snapshot_spec.json" \
+                | tee "$(results.snapshotSpec.path)"
+              echo -n "${SUBDIR}/results" \
+                | tee "$(results.resultsDir.path)"
+          - name: create-trusted-artifact
+            ref:
+              resolver: git
+              params:
+                - name: url
+                  value: $(params.catalogGitUrl)
+                - name: revision
+                  value: $(params.catalogGitRevision)
+                - name: pathInRepo
+                  value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
+            params:
+              - name: ociStorage
+                value: $(params.ociStorage)
+              - name: workDir
+                value: $(params.dataDir)
+              - name: sourceDataArtifact
+                value: $(results.sourceDataArtifact.path)
+    - name: push-rpms-to-pulp
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.catalogGitUrl)
+          - name: revision
+            value: $(params.catalogGitRevision)
+          - name: pathInRepo
+            value: tasks/managed/push-rpms-to-pulp/push-rpms-to-pulp.yaml
+      params:
+        - name: SNAPSHOT_PATH
+          value: $(tasks.collect-snapshot-data.results.snapshotSpec)
+        - name: PULP_DOMAIN
+          value: $(params.pulpDomain)
+        - name: PULP_SECRET_NAME
+          value: $(params.pulpSecretName)
+        - name: DEFAULT_ARCHITECTURES
+          value: "x86_64,aarch64"
+        - name: resultsDirPath
+          value: $(tasks.collect-snapshot-data.results.resultsDir)
+        - name: sourceDataArtifact
+          value: $(tasks.collect-snapshot-data.results.sourceDataArtifact)
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: dataDir
+          value: $(params.dataDir)
+        - name: taskGitUrl
+          value: $(params.catalogGitUrl)
+        - name: taskGitRevision
+          value: $(params.catalogGitRevision)
+      runAfter:
+        - collect-snapshot-data
