@@ -9,6 +9,10 @@ metadata:
   name: push-rpms-to-pulp
 spec:
   params:
+    - name: release
+      type: string
+      description: Namespaced name of the Release (namespace/name) — auto-populated by the release service
+      default: ""
     - name: snapshot
       type: string
       description: Namespaced name of the Snapshot (namespace/name)
@@ -22,7 +26,7 @@ spec:
     - name: catalogGitRevision
       type: string
       description: Pinned revision of release-service-catalog
-      default: "87e4b26823690e597767317e9b585d7009af6fc6"  # pin; update via renovate
+      default: "b9ed13eba03c334520e05615c47d110e6a21ce7d"  # pin; update via renovate
     - name: pulpDomain
       type: string
       description: Pulp domain to publish RPMs to
@@ -36,6 +40,8 @@ spec:
   tasks:
     - name: collect-snapshot-data
       params:
+        - name: release
+          value: $(params.release)
         - name: snapshot
           value: $(params.snapshot)
         - name: ociStorage
@@ -48,6 +54,8 @@ spec:
           value: $(params.catalogGitRevision)
       taskSpec:
         params:
+          - name: release
+            type: string
           - name: snapshot
             type: string
           - name: ociStorage
@@ -87,6 +95,27 @@ spec:
               kubectl get snapshot "${NAME}" -n "${NS}" \
                 -o jsonpath='{.spec}' | jq '.' \
                 > "${DATA_DIR}/${SUBDIR}/snapshot_spec.json"
+
+              # Reduce snapshot to only the triggering component.
+              # Without this, every release re-uploads ALL components'
+              # RPMs, which fails when a previously uploaded RPM was
+              # rebuilt with the same NEVRA but a different digest.
+              RELEASE="$(params.release)"
+              if [[ -n "${RELEASE}" ]]; then
+                IFS='/' read -r REL_NS REL_NAME <<< "${RELEASE}"
+                COMPONENT=$(kubectl get release "${REL_NAME}" -n "${REL_NS}" \
+                  -o jsonpath='{.metadata.labels.appstudio\.openshift\.io/component}' 2>/dev/null || true)
+                if [[ -n "${COMPONENT}" ]]; then
+                  echo "Reducing snapshot to component: ${COMPONENT}"
+                  BEFORE=$(jq '.components | length' "${DATA_DIR}/${SUBDIR}/snapshot_spec.json")
+                  jq --arg comp "${COMPONENT}" \
+                    '.components = [.components[] | select(.name == $comp)]' \
+                    "${DATA_DIR}/${SUBDIR}/snapshot_spec.json" > "${DATA_DIR}/${SUBDIR}/snapshot_reduced.json"
+                  mv "${DATA_DIR}/${SUBDIR}/snapshot_reduced.json" "${DATA_DIR}/${SUBDIR}/snapshot_spec.json"
+                  AFTER=$(jq '.components | length' "${DATA_DIR}/${SUBDIR}/snapshot_spec.json")
+                  echo "Reduced snapshot from ${BEFORE} to ${AFTER} component(s)"
+                fi
+              fi
 
               echo -n "${SUBDIR}/snapshot_spec.json" \
                 | tee "$(results.snapshotSpec.path)"
